@@ -144,12 +144,14 @@ In the recorded runs the guest command was `nvidia-smi; nvidia-smi -q | head -60
 - The guest log confirms the version: `NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  580.196.07  Release Build`.
 - On a host with a DKMS-installed `nvidia.ko`, check its version (`modinfo -F version`) before using the stock arm. Otherwise the comparison may run against a different baseline.
 
-Building the stock modules (from the unpacked `nvidia-580xx-open-dkms` source tree):
+Building the stock modules, run from the unpacked `nvidia-580xx-open-dkms` source tree (`usr/src/nvidia-580.196.07`). Set `NVDRIVER` to the nvdriver checkout first:
 
 ```sh
+NVDRIVER=/path/to/nvdriver
 make -j"$(nproc)" IGNORE_PREEMPT_RT_PRESENCE=1 NV_EXCLUDE_BUILD_MODULES='' \
-  KERNEL_UNAME=$(uname -r) LLVM=1 CC=clang LD=ld.lld modules
-mkdir -p target/stock-580-kmods && cp kernel-open/*.ko <nvdriver>/target/stock-580-kmods/
+  KERNEL_UNAME=$(uname -r) LLVM=1 CC=clang LD=ld.lld modules &&
+mkdir -p "$NVDRIVER/target/stock-580-kmods" &&
+cp kernel-open/*.ko "$NVDRIVER/target/stock-580-kmods/"
 ```
 
 #### ioctl captures
@@ -177,24 +179,38 @@ run() { # run NAME CMD...
     NV_CAPTURE_OUT="$dir/$name.jsonl" LD_PRELOAD="$shim" timeout 120 "$@" \
         > "$dir/$name.stdout" 2> "$dir/$name.stderr"
     rc=$?
-    echo "NV_CAPTURE $drv $name exit=$rc records=$(wc -l < "$dir/$name.jsonl")"
+    records=$(wc -l < "$dir/$name.jsonl")
+    echo "NV_CAPTURE $drv $name exit=$rc records=$records"
+    # A failed workload or an empty transcript (shim not loaded) fails the guest run.
+    [ "$rc" -eq 0 ] && [ "$records" -gt 0 ] || fail=1
 }
+fail=0
 run nvidia-smi-L nvidia-smi -L
 run nvidia-smi nvidia-smi
 run cuda-basic python3 tools/ioctl_capture/cuda_basic.py
 sync
+exit "$fail"
 ```
 
+The recorded runs used an earlier version of this wrapper without the last check and without `exit "$fail"`. Their exit codes and record counts were checked by hand from the `NV_CAPTURE` lines (listed below).
+
+Old captures are removed first. Each step runs only when the one before succeeded, and both transcripts must be non-empty before they are compared. A guest that fails before its wrapper starts therefore cannot leave stale `.jsonl` files to be compared against a fresh capture. An empty pair also cannot report a 100 % status match over zero aligned steps.
+
 ```sh
+C=target/ioctl-capture
+sudo rm -rf "$C/rust" "$C/stock" "$C"/diff-*.json &&
 sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver rust --rombar-off \
-  --modparams "driver_version=580.196.07" --timeout 300 --cmd 'sh /repo/target/ioctl-capture/guest_capture.sh rust'
+  --modparams "driver_version=580.196.07" --timeout 300 --cmd "sh /repo/$C/guest_capture.sh rust" &&
 sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver stock --rombar-off \
-  --timeout 300 --cmd 'sh /repo/target/ioctl-capture/guest_capture.sh stock'
+  --timeout 300 --cmd "sh /repo/$C/guest_capture.sh stock" &&
 for w in nvidia-smi-L nvidia-smi cuda-basic; do
-  python3 tools/ioctl_capture/replay_diff.py diff target/ioctl-capture/stock/$w.jsonl $w \
-    target/ioctl-capture/rust/$w.jsonl --gold-raw --json-report target/ioctl-capture/diff-$w.json
+  [ -s "$C/stock/$w.jsonl" ] && [ -s "$C/rust/$w.jsonl" ] || { echo "empty capture: $w" >&2; exit 1; }
+  python3 tools/ioctl_capture/replay_diff.py diff "$C/stock/$w.jsonl" "$w" \
+    "$C/rust/$w.jsonl" --gold-raw --json-report "$C/diff-$w.json"
 done
 ```
+
+Run this block in a subshell (`( ... )`) or a script, because the `exit 1` would otherwise close an interactive shell.
 
 - **Shim loaded in every run:** all six captures exited 0 with non-empty transcripts.
   - nvdriver: `nvidia-smi -L` 38 records, `nvidia-smi` 105, `cuda-basic` 576.
