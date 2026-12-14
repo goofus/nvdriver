@@ -58,11 +58,13 @@ Only these lines differ (after removing timestamps):
 - **Comparison:** `replay_diff.py diff --gold-raw <stock>.jsonl <workload> <ours>.jsonl`.
 - **Payload noise:** most payload mismatches are user-space pointers stored in the parameter blocks (`0x7ffd...` heap/stack addresses in `0x101`, `0x80170d`, `0x20801201`). They differ between any two runs and are left out below.
 
-| Workload | stock steps | nvdriver steps | status match | `roundtrip_match` |
-|---|---|---|---|---|
-| `nvidia-smi -L` | 40 | 38 | 100.0 % | n/a |
-| `nvidia-smi` | 98 | 105 | 97.92 % | n/a |
-| `cuda-basic` | 577 | 576 | 100.0 % | True on both |
+| Workload | stock steps | nvdriver steps | aligned steps | status match (aligned) | unaligned (stock only / nvdriver only) | `roundtrip_match` |
+|---|---|---|---|---|---|---|
+| `nvidia-smi -L` | 40 | 38 | 38 | 38/38 = 100.0 % | 2 / 0 | n/a |
+| `nvidia-smi` | 98 | 105 | 96 | 94/96 = 97.92 % | 2 / 9 | n/a |
+| `cuda-basic` | 577 | 576 | 576 | 576/576 = 100.0 % | 1 / 0 | True on both |
+
+The status match rate is `replay_diff.py`'s `status_match_rate_pct`. It counts only steps it could align between the two transcripts. Unaligned steps are listed separately as "missing in ours" / "extra in ours" (F-01, F-05).
 
 #### F-03: `NV0000_CTRL_CMD_GPU_GET_ID_INFO(_V2)` (`0x202`/`0x205`) sets `BOOT_MASTER`
 - `gpuFlags` (offset +4) is `0x00` on stock and `0x08` on nvdriver. Per `[A]` `ctrl0000gpu.h`, that is bit 3, `NV0000_CTRL_GPU_ID_INFO_BOOT_MASTER`.
@@ -118,13 +120,83 @@ Class list, set difference:
 - **F-09, rustc warning.** With rustc 1.100.0 the build prints: `unknown and unstable feature specified for -Ctarget-feature: harden-sls-ret / harden-sls-ijmp ... will become a hard error in a future release`.
 
 ### Reproduce
+Host preparation: the GPU stays unbound (nouveau blacklisted), and `nvidia-580xx-utils 580.196.07` provides userspace and `gsp_ga10x.bin`.
+
 ```sh
-# host (GPU bound to no driver; nouveau blacklisted)
 make modules KERNEL_UNAME=$(uname -r)
-sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver rust --rombar-off \
-  --modparams "driver_version=580.196.07" --timeout 300 \
-  --cmd 'nvidia-smi; nvidia-smi -q | head -60; python3 /repo/tools/vm/ga10x_cuda_smoke.py'
-# stock: open modules 580.196.07 built for the host kernel, copied flat into target/stock-580-kmods/
-sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver stock --rombar-off --timeout 300 --cmd '...'
 ```
-The ioctl captures used a small guest wrapper that runs each workload as `NV_CAPTURE_OUT=<file> LD_PRELOAD=nv_ioctl_capture.so timeout 120 <cmd>`, then `replay_diff.py diff --gold-raw` on the host.
+
+Smoke runs use the same guest command for both drivers. Each step checks its own exit status, so a failing `nvidia-smi` cannot be masked by a passing CUDA smoke test:
+
+```sh
+SMOKE='nvidia-smi && nvidia-smi -q > /tmp/q.txt && head -60 /tmp/q.txt && python3 /repo/tools/vm/ga10x_cuda_smoke.py'
+sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver rust --rombar-off \
+  --modparams "driver_version=580.196.07" --timeout 300 --cmd "$SMOKE"
+sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver stock --rombar-off \
+  --timeout 300 --cmd "$SMOKE"
+```
+
+In the recorded runs the guest command was `nvidia-smi; nvidia-smi -q | head -60; python3 /repo/tools/vm/ga10x_cuda_smoke.py`. With `;`, only the last command's status reached `NV_RS_VFIO_RUN_END rc=0`. The complete `nvidia-smi` table and the first 60 lines of `nvidia-smi -q` are present in both serial logs for the two drivers, so neither `nvidia-smi` step failed.
+
+#### Stock modules: which `nvidia.ko` the guest loads
+- The stock arm of `run_vfio_guest.py` loads `/usr/lib/modules/<kver>/updates/dkms/nvidia.ko` when that file exists. Only otherwise does it use `/repo/target/stock-580-kmods/`.
+- On this host there was no `updates/` directory for `7.3.8-1-cachyos` (no DKMS installed). The guest therefore loaded the copy in `target/stock-580-kmods/` (sha256 above).
+- The guest log confirms the version: `NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  580.196.07  Release Build`.
+- On a host with a DKMS-installed `nvidia.ko`, check its version (`modinfo -F version`) before using the stock arm. Otherwise the comparison may run against a different baseline.
+
+Building the stock modules (from the unpacked `nvidia-580xx-open-dkms` source tree):
+
+```sh
+make -j"$(nproc)" IGNORE_PREEMPT_RT_PRESENCE=1 NV_EXCLUDE_BUILD_MODULES='' \
+  KERNEL_UNAME=$(uname -r) LLVM=1 CC=clang LD=ld.lld modules
+mkdir -p target/stock-580-kmods && cp kernel-open/*.ko <nvdriver>/target/stock-580-kmods/
+```
+
+#### ioctl captures
+Build the shim on the host. Its absolute guest path is used in `LD_PRELOAD`, because a bare file name is not looked up in the working directory:
+
+```sh
+mkdir -p target/ioctl-capture
+gcc -shared -fPIC -O1 -pthread -o target/ioctl-capture/nv_ioctl_capture.so \
+  tools/ioctl_capture/nv_ioctl_capture.c -ldl
+```
+
+Guest wrapper `target/ioctl-capture/guest_capture.sh` (busybox `sh`):
+
+```sh
+#!/bin/sh
+drv=${1:?usage: guest_capture.sh rust|stock}
+case "$drv" in rust|stock) ;; *) echo "bad driver tag: $drv"; exit 2 ;; esac
+cd /repo || exit 2
+dir=/repo/target/ioctl-capture/$drv
+mkdir -p "$dir"
+shim=/repo/target/ioctl-capture/nv_ioctl_capture.so
+run() { # run NAME CMD...
+    name=$1; shift
+    : > "$dir/$name.jsonl"
+    NV_CAPTURE_OUT="$dir/$name.jsonl" LD_PRELOAD="$shim" timeout 120 "$@" \
+        > "$dir/$name.stdout" 2> "$dir/$name.stderr"
+    rc=$?
+    echo "NV_CAPTURE $drv $name exit=$rc records=$(wc -l < "$dir/$name.jsonl")"
+}
+run nvidia-smi-L nvidia-smi -L
+run nvidia-smi nvidia-smi
+run cuda-basic python3 tools/ioctl_capture/cuda_basic.py
+sync
+```
+
+```sh
+sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver rust --rombar-off \
+  --modparams "driver_version=580.196.07" --timeout 300 --cmd 'sh /repo/target/ioctl-capture/guest_capture.sh rust'
+sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver stock --rombar-off \
+  --timeout 300 --cmd 'sh /repo/target/ioctl-capture/guest_capture.sh stock'
+for w in nvidia-smi-L nvidia-smi cuda-basic; do
+  python3 tools/ioctl_capture/replay_diff.py diff target/ioctl-capture/stock/$w.jsonl $w \
+    target/ioctl-capture/rust/$w.jsonl --gold-raw --json-report target/ioctl-capture/diff-$w.json
+done
+```
+
+- **Shim loaded in every run:** all six captures exited 0 with non-empty transcripts.
+  - nvdriver: `nvidia-smi -L` 38 records, `nvidia-smi` 105, `cuda-basic` 576.
+  - stock: 40, 98 and 577.
+- **`cuda_basic.py` output:** `roundtrip_match True` on both drivers.
