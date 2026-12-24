@@ -41,7 +41,7 @@ Redacted: hostname, user names, local paths, GPU UUID, PDI.
 - [x] Teardown: FWSEC-SB result 0, booter-unload result 0, WPR2 cleared, `rmmod nvidia_rs` OK.
 - [x] Host stayed clean through all four VM runs (`/proc/sys/kernel/tainted` unchanged, no oops).
 
-### Smoke comparison: `nvidia-smi -q` and CUDA smoke output `[O]`
+### Smoke comparison: `nvidia-smi`, the first 60 lines of `nvidia-smi -q`, and CUDA smoke output `[O]`
 Only these lines differ (after removing timestamps):
 
 | Item | nvdriver | stock |
@@ -149,7 +149,7 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:01:00.0 --driver stock --romb
   --cmd 'nvidia-smi; nvidia-smi -q | head -60; python3 /repo/tools/vm/ga10x_cuda_smoke.py'
 ```
 
-`NV_RS_VFIO_RUN_END rc=0` carries only the status of the last command, the CUDA smoke test. The exit status of the two `nvidia-smi` steps was not captured. Both serial logs contain their complete output.
+`NV_RS_VFIO_RUN_END rc=0` carries only the status of the last command, the CUDA smoke test. The exit status of the two `nvidia-smi` steps was not captured. Both serial logs contain the output of `nvidia-smi` and at most the first 60 lines of `nvidia-smi -q`.
 
 **3. ioctl captures.** The shim is built on the host. The guest wrapper loads it by its absolute guest path.
 
