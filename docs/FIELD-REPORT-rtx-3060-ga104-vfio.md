@@ -199,7 +199,7 @@ The `NV_CAPTURE` lines were checked by hand. All six workloads exited 0 with non
 
 `cuda_basic.py` printed `roundtrip_match True` on both drivers.
 
-**With a newer runner:** the recorded runs used `run_vfio_guest.py` at `a7f991b7`, which exported `/repo` writable. The current runner exports it read-only, so this wrapper cannot write its transcripts there. To get new ones out, set `dir=/tmp/ioctl-capture/$drv` in the wrapper (guest tmpfs) and print the files to the serial console, which the runner saves as `serial.log` in its output directory. Use this as `--cmd`, here for `rust`:
+**With a newer runner:** the recorded runs used `run_vfio_guest.py` at `a7f991b7`, which exported `/repo` writable. The current runner exports it read-only, so this wrapper cannot write its transcripts there. To get new ones out, set `dir=/tmp/ioctl-capture/$drv` in the wrapper (guest tmpfs) and print the files to the serial console, which the runner saves as `serial.log`. Use this as `--cmd`, here for `rust`:
 
 ```sh
 sh /repo/target/ioctl-capture/guest_capture.sh rust; rc=$?
@@ -207,10 +207,11 @@ tar -C /tmp/ioctl-capture/rust -czf /tmp/cap.tgz .
 echo "CAP_SHA256 $(sha256sum < /tmp/cap.tgz)"; base64 /tmp/cap.tgz | sed "s/^/CAP /"; (exit $rc)
 ```
 
-Then unpack on the host. The checksum must match the `CAP_SHA256` line, because a kernel message can split a console line:
+Then unpack on the host. The runner prints its output directory as `run directory: <path>`; under `sudo` only root can read it. The checksum must match the `CAP_SHA256` line in the log, because a kernel message can split a console line:
 
 ```sh
-tr -d '\r' < serial.log | sed -n 's/^CAP //p' | base64 -d > cap.tgz && sha256sum < cap.tgz
+RUN_DIR=/path/printed/by/the/runner
+sudo cat "$RUN_DIR/serial.log" | tr -d '\r' | sed -n 's/^CAP //p' | base64 -d > cap.tgz && sha256sum < cap.tgz
 mkdir -p target/ioctl-capture/rust && tar -C target/ioctl-capture/rust -xzf cap.tgz
 ```
 
