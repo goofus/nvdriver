@@ -13,9 +13,10 @@ Both GA102s on bare metal, stock `nvidia` blacklisted at boot (`module_blacklist
 
 nvdriver and the stock open modules 580.196.07 ran one after the other in the same VM. GSP-RM boots through the bundled
 Ga10x booters, `ga10x_cuda_smoke.py` passes 7 of 7 on both drivers and `rmmod` is clean. The aligned ioctl statuses match
-stock for `nvidia-smi -L` (38 of 38), `nvidia-smi` (94 of 96) and `cuda_basic.py` (576 of 576). The report lists the
-payloads that differ, among them the boot-master flag, the InfoROM ECC answers and the GR context buffer size, without a
-root cause. There is no HMM, and CUDA sees 9 MiB less VRAM. Display and graphics were not tested.
+stock for `nvidia-smi -L` (38 of 38), `nvidia-smi` (94 of 96) and `cuda_basic.py` (576 of 576); that rate does not cover
+the RM statuses embedded in UVM calls. The report lists the payloads that differ, among them the boot-master flag, the
+InfoROM ECC answers and the GR context buffer size, without a root cause. There is no HMM, and CUDA sees 9 MiB less VRAM.
+Display and graphics were not tested.
 
 ## NVIDIA CMP 50HX (TU102-100, 10 GiB, 64 MiB BAR1), CachyOS kernel 7.3.9 (`580.178.04` GSP-RM; bare `master` and #1858) — [full report](FIELD-REPORT-cmp-50hx-tu102.md)
 

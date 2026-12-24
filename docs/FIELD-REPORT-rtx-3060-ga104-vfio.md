@@ -66,6 +66,8 @@ Only these lines differ (after removing timestamps):
 
 The status match rate is `replay_diff.py`'s `status_match_rate_pct`. It counts only steps it could align between the two transcripts. Unaligned steps are listed separately as "missing in ours" / "extra in ours" (F-01, F-05).
 
+**The rate does not cover embedded UVM statuses.** For UVM ioctls (133 of the 576 aligned `cuda-basic` steps) it compares only the ioctl return. The captures have no `rm_status` field: `NV_CAPTURE_UVM_ABI`, which records it, did not exist at `a7f991b7`. The rates therefore do not establish UVM status parity. For example, `UVM_MM_INITIALIZE` counts as a match although its `rmStatus` is `0x10006` on nvdriver and `0` on stock (F-01).
+
 #### F-03: `NV0000_CTRL_CMD_GPU_GET_ID_INFO(_V2)` (`0x202`/`0x205`) sets `BOOT_MASTER`
 - `gpuFlags` (offset +4) is `0x00` on stock and `0x08` on nvdriver. Per `[A]` `ctrl0000gpu.h`, that is bit 3, `NV0000_CTRL_GPU_ID_INFO_BOOT_MASTER`.
 - The nvdriver log shows `ga10x: ACPI sysinfo: primary=1`.
@@ -99,7 +101,7 @@ The status match rate is `replay_diff.py`'s `status_match_rate_pct`. It counts o
 | `NV0000_CTRL_CMD_SYSTEM_GET_FEATURES` (`0x1f0`) | features | `0x08` (`UUID_BASED_MEM_SHARING`) | `0x09` (+ bit 0 `SLI`) |
 | `NV0080_CTRL_CMD_FB_GET_CAPS_V2` (`0x801307`) | byte 2 | `0x12` | `0x1a` (+ `0x08`, not named in the 580.196.07 SDK headers) |
 | `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`0x20802a0a`) | CE2 / CE3 byte 0 | `0xe2` / `0xe2` | `0xe6` (+ `CE_SYSMEM_READ`) / `0xea` (+ `CE_SYSMEM_WRITE`) |
-| `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE` (`0x20801218`) | `totalBufferSize`, all 8 calls | **`0xec9000`** (15.04 MiB) | **`0xb0a000`** (11.04 MiB) |
+| `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE` (`0x20801218`) | `totalBufferSize`, all 8 calls | **`0xec9000`** (14.79 MiB) | **`0xb0a000`** (11.04 MiB) |
 | `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (`0x800292`) | `numClasses` | 107 | 110 |
 | `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`0x13a`) | byte +0x48 | `0x00` | `0x67` |
 | `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`0x20801303`) | 3 of the queried values (+0x8, +0x10, ...) | differ | differ (not decoded) |
@@ -196,6 +198,23 @@ The `NV_CAPTURE` lines were checked by hand. All six workloads exited 0 with non
 - stock: 40, 98 and 577.
 
 `cuda_basic.py` printed `roundtrip_match True` on both drivers.
+
+**With a newer runner:** the recorded runs used `run_vfio_guest.py` at `a7f991b7`, which exported `/repo` writable. The current runner exports it read-only, so this wrapper cannot write its transcripts there. To get new ones out, set `dir=/tmp/ioctl-capture/$drv` in the wrapper (guest tmpfs) and print the files to the serial console, which the runner saves as `serial.log` in its output directory. Use this as `--cmd`, here for `rust`:
+
+```sh
+sh /repo/target/ioctl-capture/guest_capture.sh rust; rc=$?
+tar -C /tmp/ioctl-capture/rust -czf /tmp/cap.tgz .
+echo "CAP_SHA256 $(sha256sum < /tmp/cap.tgz)"; base64 /tmp/cap.tgz | sed "s/^/CAP /"; (exit $rc)
+```
+
+Then unpack on the host. The checksum must match the `CAP_SHA256` line, because a kernel message can split a console line:
+
+```sh
+tr -d '\r' < serial.log | sed -n 's/^CAP //p' | base64 -d > cap.tgz && sha256sum < cap.tgz
+mkdir -p target/ioctl-capture/rust && tar -C target/ioctl-capture/rust -xzf cap.tgz
+```
+
+I checked this encode/decode path on the host with the recorded transcripts and a simulated console log, not in a VM with the current runner.
 
 **4. Comparison**, once per workload (`nvidia-smi-L`, `nvidia-smi`, `cuda-basic`). `replay_diff.py` exits non-zero when it finds divergences, which all three workloads have:
 
